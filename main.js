@@ -782,15 +782,24 @@ class RelationGraphView extends obsidian.ItemView {
     this.renderControlBar(contentEl);
     this.renderGraphCanvas(contentEl);
 
-    this.refreshBaseDropdown();
+    const initGraph = () => {
+      this.refreshBaseDropdown();
+      requestAnimationFrame(() => this.resetView());
+      setTimeout(() => this.resetView(), 100);
+    };
 
-    requestAnimationFrame(() => this.resetView());
-    setTimeout(() => this.resetView(), 100);
+    if (this.app.workspace.layoutReady) {
+      initGraph();
+    } else {
+      this.app.workspace.onLayoutReady(initGraph);
+    }
 
-    let debounceTimer = null;
+    this._autoRefreshTimer = null;
     const triggerAutoRefresh = () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
+      if (!this.app.workspace.layoutReady) return;
+      if (this._autoRefreshTimer) clearTimeout(this._autoRefreshTimer);
+      this._autoRefreshTimer = setTimeout(() => {
+        this._autoRefreshTimer = null;
         this.updateGraph();
       }, 300);
     };
@@ -802,6 +811,10 @@ class RelationGraphView extends obsidian.ItemView {
   }
 
   onClose() {
+    if (this._autoRefreshTimer) {
+      clearTimeout(this._autoRefreshTimer);
+      this._autoRefreshTimer = null;
+    }
     if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -1623,12 +1636,18 @@ class RelationGraphView extends obsidian.ItemView {
     // Only pre-relax if this is the very first render and nodes aren't pinned yet
     const anyPinned = nodes.some(n => n.isPinned);
     if (!this.hasRenderedOnce && !anyPinned) {
-      for (let step = 0; step < 80; step++) {
-        const relaxAlpha = Math.max(0.02, 1 - (step / 80));
+      const preSteps = nodes.length > 400
+        ? Math.max(10, Math.min(80, Math.floor(32000 / nodes.length)))
+        : 80;
+      for (let step = 0; step < preSteps; step++) {
+        const relaxAlpha = Math.max(0.02, 1 - (step / preSteps));
         this.computePhysics(relaxAlpha);
       }
       this.hasRenderedOnce = true;
       this.resetView();
+      if (preSteps < 80) {
+        this.wakeSimulation(0.35);
+      }
     } else {
       this.hasRenderedOnce = true;
     }
@@ -1961,38 +1980,76 @@ class RelationGraphView extends obsidian.ItemView {
     const minCollisionDist = 75;
     const maxRepulseDist = 420;
 
-    // 1. All-pairs Coulomb repulsion with local neighborhood cutoff (prevents outward hollow ballooning)
-    for (let i = 0; i < nodes.length; i++) {
-      for (let j = i + 1; j < nodes.length; j++) {
+    const applyPairRepulsion = (a, b) => {
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      let distSq = dx * dx + dy * dy;
+      let dist = Math.sqrt(distSq);
+      if (!dist || dist < 0.1) {
+        dx = (Math.random() - 0.5) || 1;
+        dy = (Math.random() - 0.5) || 1;
+        distSq = dx * dx + dy * dy;
+        dist = Math.sqrt(distSq);
+      }
+
+      // Soft collision buffer if nodes get too close to prevent overlapping circles and text labels
+      if (dist < minCollisionDist) {
+        const push = (minCollisionDist - dist) * 0.45 * alpha;
+        const px = (dx / dist) * push;
+        const py = (dy / dist) * push;
+        if (a !== this.draggedNode && !a.isPinned) { a.vx -= px; a.vy -= py; }
+        if (b !== this.draggedNode && !b.isPinned) { b.vx += px; b.vy += py; }
+      }
+
+      // Smooth neighborhood Coulomb repulsion
+      if (dist < maxRepulseDist) {
+        const force = (repulseStrength / (distSq + 200)) * alpha;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        if (a !== this.draggedNode && !a.isPinned) { a.vx -= fx; a.vy -= fy; }
+        if (b !== this.draggedNode && !b.isPinned) { b.vx += fx; b.vy += fy; }
+      }
+    };
+
+    // 1. Neighborhood Coulomb repulsion (spatial hash grid for large graphs keeps O(N) performance)
+    if (nodes.length <= 200) {
+      for (let i = 0; i < nodes.length; i++) {
+        for (let j = i + 1; j < nodes.length; j++) {
+          applyPairRepulsion(nodes[i], nodes[j]);
+        }
+      }
+    } else {
+      const cellSize = maxRepulseDist;
+      const grid = new Map();
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (!Number.isFinite(n.x)) { n.x = 0; n.vx = 0; }
+        if (!Number.isFinite(n.y)) { n.y = 0; n.vy = 0; }
+        const cx = Math.floor(n.x / cellSize);
+        const cy = Math.floor(n.y / cellSize);
+        const key = `${cx},${cy}`;
+        let bucket = grid.get(key);
+        if (!bucket) {
+          bucket = [];
+          grid.set(key, bucket);
+        }
+        bucket.push(i);
+      }
+      for (let i = 0; i < nodes.length; i++) {
         const a = nodes[i];
-        const b = nodes[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let distSq = dx * dx + dy * dy;
-        let dist = Math.sqrt(distSq);
-        if (!dist || dist < 0.1) {
-          dx = (Math.random() - 0.5) || 1;
-          dy = (Math.random() - 0.5) || 1;
-          distSq = dx * dx + dy * dy;
-          dist = Math.sqrt(distSq);
-        }
-
-        // Soft collision buffer if nodes get too close to prevent overlapping circles and text labels
-        if (dist < minCollisionDist) {
-          const push = (minCollisionDist - dist) * 0.45 * alpha;
-          const px = (dx / dist) * push;
-          const py = (dy / dist) * push;
-          if (a !== this.draggedNode && !a.isPinned) { a.vx -= px; a.vy -= py; }
-          if (b !== this.draggedNode && !b.isPinned) { b.vx += px; b.vy += py; }
-        }
-
-        // Smooth neighborhood Coulomb repulsion
-        if (dist < maxRepulseDist) {
-          const force = (repulseStrength / (distSq + 200)) * alpha;
-          const fx = (dx / dist) * force;
-          const fy = (dy / dist) * force;
-          if (a !== this.draggedNode && !a.isPinned) { a.vx -= fx; a.vy -= fy; }
-          if (b !== this.draggedNode && !b.isPinned) { b.vx += fx; b.vy += fy; }
+        const cx = Math.floor(a.x / cellSize);
+        const cy = Math.floor(a.y / cellSize);
+        for (let ox = -1; ox <= 1; ox++) {
+          for (let oy = -1; oy <= 1; oy++) {
+            const bucket = grid.get(`${cx + ox},${cy + oy}`);
+            if (!bucket) continue;
+            for (let k = 0; k < bucket.length; k++) {
+              const j = bucket[k];
+              if (j > i) {
+                applyPairRepulsion(a, nodes[j]);
+              }
+            }
+          }
         }
       }
     }
@@ -2018,7 +2075,11 @@ class RelationGraphView extends obsidian.ItemView {
     }
 
     // 3. Degree-weighted radial center gravity & velocity damping (Hubs in center, leaves on outer rim, circular shape)
-    const maxDeg = Math.max(...nodes.map(n => n.deg || 0), 1);
+    let maxDeg = 1;
+    for (let i = 0; i < nodes.length; i++) {
+      const d = nodes[i].deg || 0;
+      if (d > maxDeg) maxDeg = d;
+    }
     for (const n of nodes) {
       if (n === this.draggedNode || n.isPinned) {
         n.vx = 0;
@@ -2565,12 +2626,20 @@ class FamilyTreeView extends obsidian.ItemView {
 
   async onOpen() {
     this.buildUI();
-    this.loadAndRenderTree();
+    if (this.app.workspace.layoutReady) {
+      this.loadAndRenderTree();
+    } else {
+      this.app.workspace.onLayoutReady(() => {
+        this.loadAndRenderTree();
+      });
+    }
 
-    let debounceTimer = null;
+    this._autoRefreshTimer = null;
     const triggerAutoRefresh = () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
+      if (!this.app.workspace.layoutReady) return;
+      if (this._autoRefreshTimer) clearTimeout(this._autoRefreshTimer);
+      this._autoRefreshTimer = setTimeout(() => {
+        this._autoRefreshTimer = null;
         this.populatePropSelect();
         this.populateValueSelect();
         this.populateExcludePropSelect();
@@ -2585,7 +2654,10 @@ class FamilyTreeView extends obsidian.ItemView {
   }
 
   async onClose() {
-    // Cleanup if needed
+    if (this._autoRefreshTimer) {
+      clearTimeout(this._autoRefreshTimer);
+      this._autoRefreshTimer = null;
+    }
   }
 
   buildUI() {
@@ -3283,14 +3355,27 @@ class FamilyTreeView extends obsidian.ItemView {
         });
       });
 
-      // 3. Third pass: Automatic Sibling Inference from Shared Parents
+      // 3. Third pass: Automatic Sibling Inference from Shared Parents (O(N) via parent index)
       const peopleArray = Object.values(peopleMap);
+      const parentToChildren = new Map();
       for (let i = 0; i < peopleArray.length; i++) {
-        for (let j = i + 1; j < peopleArray.length; j++) {
-          const p1 = peopleArray[i];
-          const p2 = peopleArray[j];
-          const sharedParents = p1.parents.filter(par => p2.parents.includes(par));
-          if (sharedParents.length > 0) {
+        const p = peopleArray[i];
+        for (let k = 0; k < p.parents.length; k++) {
+          const par = p.parents[k];
+          let group = parentToChildren.get(par);
+          if (!group) {
+            group = [];
+            parentToChildren.set(par, group);
+          }
+          group.push(p);
+        }
+      }
+      for (const group of parentToChildren.values()) {
+        if (group.length < 2) continue;
+        for (let i = 0; i < group.length; i++) {
+          const p1 = group[i];
+          for (let j = i + 1; j < group.length; j++) {
+            const p2 = group[j];
             if (!p1.siblings.includes(p2.id)) p1.siblings.push(p2.id);
             if (!p2.siblings.includes(p1.id)) p2.siblings.push(p1.id);
           }
@@ -4738,19 +4823,59 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     this.flushPending = false;
     this.writeGuard = new Set();
     this.fileRelationsSnapshot = new Map();
+    this.knownNonRelationFiles = new Set();
+    this.referencedRelationTargets = new Set();
+    this._fileByLowerBasename = new Map();
+    this._relConfigCache = null;
+    this.snapshotInitialized = false;
+    this._initialResolvedDone = false;
     this.tombstones = new Map();
     this.recentlyCreatedNotes = new Map();
 
-    if (this.app.workspace.layoutReady) {
+    const registerCreateWatcher = () => {
+      this.registerEvent(
+        this.app.vault.on("create", file => {
+          if (file instanceof obsidian.TFile && file.extension === "md") {
+            this._fileByLowerBasename.set(file.basename.toLowerCase(), file);
+            if (this.recentlyCreatedNotes) {
+              this.recentlyCreatedNotes.set(file.path, Date.now() + 10000);
+            }
+            setTimeout(() => this.onNoteCreated(file), 50);
+            setTimeout(() => this.onNoteCreated(file), 250);
+            setTimeout(() => this.onNoteCreated(file), 600);
+          }
+        })
+      );
+    };
+
+    const initializeAfterLayout = () => {
       this.initRelationsSnapshot();
+      this.snapshotInitialized = true;
+      registerCreateWatcher();
+    };
+
+    if (this.app.workspace.layoutReady) {
+      this._initialResolvedDone = true;
+      initializeAfterLayout();
     } else {
       this.app.workspace.onLayoutReady(() => {
-        this.initRelationsSnapshot();
+        initializeAfterLayout();
       });
+      this.registerEvent(
+        this.app.metadataCache.on("resolved", () => {
+          if (!this._initialResolvedDone) {
+            this._initialResolvedDone = true;
+            if (this.snapshotInitialized) {
+              this.initRelationsSnapshot();
+            }
+          }
+        })
+      );
     }
 
     this.registerEvent(
       this.app.metadataCache.on("changed", file => {
+        if (!this.snapshotInitialized) return;
         if (file instanceof obsidian.TFile && file.extension === "md") {
           if (this.writeGuard.has(file.path)) return;
           this.onNoteChanged(file);
@@ -4760,6 +4885,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
 
     this.registerEvent(
       this.app.vault.on("modify", file => {
+        if (!this.snapshotInitialized) return;
         if (file instanceof obsidian.TFile && file.extension === "md") {
           if (this.writeGuard.has(file.path)) return;
           setTimeout(() => {
@@ -4772,25 +4898,32 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     );
 
     this.registerEvent(
-      this.app.vault.on("create", file => {
+      this.app.workspace.on("file-open", file => {
+        if (!this.snapshotInitialized) return;
         if (file instanceof obsidian.TFile && file.extension === "md") {
-          if (this.recentlyCreatedNotes) {
-            this.recentlyCreatedNotes.set(file.path, Date.now() + 10000);
+          const cache = this.app.metadataCache.getFileCache(file);
+          if (cache) {
+            const s = this.extractRelationsSnapshot(file, cache);
+            if (s && this.hasAnyRelationInSnap(s)) {
+              this.fileRelationsSnapshot.set(file.path, s);
+              this.knownNonRelationFiles.delete(file.path);
+              this.addSnapTargetsToReferenced(s);
+            } else if (cache.frontmatter) {
+              this.knownNonRelationFiles.add(file.path);
+            }
           }
-          setTimeout(() => this.onNoteCreated(file), 50);
-          setTimeout(() => this.onNoteCreated(file), 250);
-          setTimeout(() => this.onNoteCreated(file), 600);
         }
       })
     );
 
     this.registerEvent(
-      this.app.workspace.on("file-open", file => {
+      this.app.vault.on("delete", file => {
         if (file instanceof obsidian.TFile && file.extension === "md") {
-          const cache = this.app.metadataCache.getFileCache(file);
-          if (cache) {
-            const s = this.extractRelationsSnapshot(file, cache);
-            if (s) this.fileRelationsSnapshot.set(file.path, s);
+          this.fileRelationsSnapshot.delete(file.path);
+          this.knownNonRelationFiles.delete(file.path);
+          const lo = file.basename.toLowerCase();
+          if (this._fileByLowerBasename.get(lo)?.path === file.path) {
+            this._fileByLowerBasename.delete(lo);
           }
         }
       })
@@ -4798,6 +4931,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
 
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
+        if (!this.snapshotInitialized) return;
         if (file instanceof obsidian.TFile && file.extension === "md") {
           this.onNoteRenamed(file, oldPath);
         }
@@ -4915,11 +5049,146 @@ class RelationsSuitePlugin extends obsidian.Plugin {
         this.settings[key] = [];
       }
     }
+    this._relConfigCache = null;
   }
 
   async saveSettings() {
     await this.saveData(this.settings);
+    this._relConfigCache = null;
     this.initRelationsSnapshot();
+  }
+
+  _getRelationConfig() {
+    if (this._relConfigCache) return this._relConfigCache;
+    const S = this.settings;
+
+    const getPropKeys = (k1, k2, fallbackNames = []) => {
+      const list = [...this.getPropList(S[k1]), ...this.getPropList(S[k2])];
+      const arr = list.length > 0 ? [...new Set(list)] : fallbackNames;
+      const lowerArr = arr.map(s => s.toLowerCase().trim()).filter(Boolean);
+      return {
+        raw: arr,
+        lowerArr,
+        lowerSet: new Set(lowerArr)
+      };
+    };
+
+    const fat = getPropKeys("fatherProperty", "fatherProps", ["father"]);
+    const mot = getPropKeys("motherProperty", "motherProps", ["mother"]);
+    const husb = getPropKeys("husbandProperty", "husbandProps", ["husband"]);
+    const wife = getPropKeys("wifeProperty", "wifeProps", ["wife"]);
+    const son = getPropKeys("sonProperty", "sonProps", ["son"]);
+    const dau = getPropKeys("daughterProperty", "daughterProps", ["daughter"]);
+    const bro = getPropKeys("brotherProperty", "brotherProps", ["brother"]);
+    const sis = getPropKeys("sisterProperty", "sisterProps", ["sister"]);
+
+    const activeRelations = [];
+    const customKeys = [];
+    for (const rel of (S.relations || [])) {
+      if (rel.enabled === false || !rel.forward || !rel.inverse) continue;
+      const fwd = rel.forward.trim();
+      const inv = rel.inverse.trim();
+      if (!fwd || !inv) continue;
+      const fwdLo = fwd.toLowerCase();
+      const invLo = inv.toLowerCase();
+      activeRelations.push({ forward: fwd, inverse: inv, fwdLo, invLo });
+      customKeys.push(fwdLo, invLo);
+    }
+
+    const defaultRelKeys = ["father", "mother", "husband", "wife", "son", "daughter", "brother", "sister"];
+    const allConfiguredRelationKeys = new Set([
+      ...fat.lowerArr, ...mot.lowerArr, ...husb.lowerArr, ...wife.lowerArr,
+      ...son.lowerArr, ...dau.lowerArr, ...bro.lowerArr, ...sis.lowerArr,
+      ...customKeys, ...defaultRelKeys
+    ]);
+
+    const exclVals = [
+      ...(S.excludeValues || []),
+      ...(S.ft_excludeValues || [])
+    ].map(v => bare(String(v || "")).toLowerCase().trim()).filter(Boolean);
+
+    const folders = (S.includedFolders || [])
+      .map(f => f.trim().replace(/^\/|\/$/g, "").replace(/\\/g, "/").toLowerCase())
+      .filter(Boolean);
+
+    this._relConfigCache = {
+      fat, mot, husb, wife, son, dau, bro, sis,
+      activeRelations,
+      allConfiguredRelationKeys,
+      exclValsSet: new Set(exclVals),
+      exclProp: (S.ft_excludePropertyName || S.excludePropertyName || "").toLowerCase().trim(),
+      exclPropVal: (S.ft_excludePropertyValue || S.excludePropertyValue || "").toLowerCase().trim(),
+      folders
+    };
+    return this._relConfigCache;
+  }
+
+  isFileExcludedBySettings(file, cache, cfg) {
+    const bLo = file.basename.toLowerCase().trim();
+    if (cfg.exclValsSet.has(bLo)) return true;
+
+    if (cache && cache.frontmatter && cfg.exclProp && cfg.exclProp !== "(none)") {
+      const fm = cache.frontmatter;
+      const realEp = Object.keys(fm).find(x => x.toLowerCase() === cfg.exclProp);
+      if (realEp && fm[realEp] != null) {
+        const rawVal = fm[realEp];
+        const arr = Array.isArray(rawVal) ? rawVal : [rawVal];
+        const vals = arr.map(x => bare(typeof x === "object" ? (x.link || "") : String(x || "")).toLowerCase().trim()).filter(Boolean);
+        if (vals.some(v => (cfg.exclPropVal && v === cfg.exclPropVal) || cfg.exclValsSet.has(v))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  hasAnyRelationInSnap(snap) {
+    if (!snap) return false;
+    if ((snap.fathers && snap.fathers.length) ||
+        (snap.mothers && snap.mothers.length) ||
+        (snap.husbands && snap.husbands.length) ||
+        (snap.wives && snap.wives.length) ||
+        (snap.sons && snap.sons.length) ||
+        (snap.daughters && snap.daughters.length) ||
+        (snap.brothers && snap.brothers.length) ||
+        (snap.sisters && snap.sisters.length)) {
+      return true;
+    }
+    if (snap.custom) {
+      for (const c of snap.custom) {
+        if ((c.forwardTargets && c.forwardTargets.length) || (c.inverseTargets && c.inverseTargets.length)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  addSnapTargetsToReferenced(snap) {
+    if (!snap || !this.referencedRelationTargets) return;
+    const lists = [
+      snap.fathers, snap.mothers, snap.husbands, snap.wives,
+      snap.sons, snap.daughters, snap.brothers, snap.sisters
+    ];
+    for (const list of lists) {
+      if (!list) continue;
+      for (const name of list) {
+        if (name) this.referencedRelationTargets.add(name);
+      }
+    }
+    if (snap.custom) {
+      for (const c of snap.custom) {
+        if (c.forwardTargets) for (const name of c.forwardTargets) if (name) this.referencedRelationTargets.add(name);
+        if (c.inverseTargets) for (const name of c.inverseTargets) if (name) this.referencedRelationTargets.add(name);
+      }
+    }
+  }
+
+  rebuildReferencedTargets() {
+    this.referencedRelationTargets.clear();
+    for (const snap of this.fileRelationsSnapshot.values()) {
+      this.addSnapTargetsToReferenced(snap);
+    }
   }
 
 /* ─── folder filter ─── */
@@ -4927,106 +5196,35 @@ class RelationsSuitePlugin extends obsidian.Plugin {
   isIncluded(file) {
     if (!file || !(file instanceof obsidian.TFile) || file.extension !== "md") return false;
 
-    const normPath = file.path.replace(/\\/g, "/").toLowerCase();
-    const bLo = file.basename.toLowerCase().trim();
+    const cfg = this._getRelationConfig();
+    const cache = this.app.metadataCache.getFileCache(file);
 
     // 1. Excluded values and properties filter from settings
-    const exclVals = [
-      ...(this.settings.excludeValues || []),
-      ...(this.settings.ft_excludeValues || [])
-    ].map(v => bare(String(v || "")).toLowerCase().trim()).filter(Boolean);
-    if (exclVals.includes(bLo)) return false;
+    if (this.isFileExcludedBySettings(file, cache, cfg)) return false;
 
-    const cache = this.app.metadataCache.getFileCache(file);
-    if (cache && cache.frontmatter) {
-      const fm = cache.frontmatter;
-      const exclProp = (this.settings.ft_excludePropertyName || this.settings.excludePropertyName || "").toLowerCase().trim();
-      const exclPropVal = (this.settings.ft_excludePropertyValue || this.settings.excludePropertyValue || "").toLowerCase().trim();
-      if (exclProp && exclProp !== "(none)") {
-        const realEp = Object.keys(fm).find(x => x.toLowerCase() === exclProp);
-        if (realEp && fm[realEp] != null) {
-          const rawVal = fm[realEp];
-          const arr = Array.isArray(rawVal) ? rawVal : [rawVal];
-          const vals = arr.map(x => bare(typeof x === "object" ? (x.link || "") : String(x || "")).toLowerCase().trim()).filter(Boolean);
-          if (vals.some(v => (exclPropVal && v === exclPropVal) || exclVals.includes(v))) {
-            return false;
-          }
-        }
-      }
-    }
+    // Fast path: if no folder filter is configured, all non-excluded notes are included in O(1)
+    if (!cfg.folders.length) return true;
 
-    const customKeys = (this.settings.relations || [])
-      .filter(r => r.enabled !== false && r.forward && r.inverse)
-      .flatMap(r => [r.forward.toLowerCase().trim(), r.inverse.toLowerCase().trim()]);
-
-    const userFamilyKeys = [
-      ...this.getPropList(this.settings.fatherProperty),
-      ...this.getPropList(this.settings.motherProperty),
-      ...this.getPropList(this.settings.husbandProperty),
-      ...this.getPropList(this.settings.wifeProperty),
-      ...this.getPropList(this.settings.sonProperty),
-      ...this.getPropList(this.settings.daughterProperty),
-      ...this.getPropList(this.settings.brotherProperty),
-      ...this.getPropList(this.settings.sisterProperty),
-      ...this.getPropList(this.settings.fatherProps),
-      ...this.getPropList(this.settings.motherProps),
-      ...this.getPropList(this.settings.husbandProps),
-      ...this.getPropList(this.settings.wifeProps),
-      ...this.getPropList(this.settings.sonProps),
-      ...this.getPropList(this.settings.daughterProps),
-      ...this.getPropList(this.settings.brotherProps),
-      ...this.getPropList(this.settings.sisterProps),
-    ].map(k => k.toLowerCase().trim()).filter(Boolean);
-    const defaultRelKeys = ["father", "mother", "husband", "wife", "son", "daughter", "brother", "sister"];
-    const allConfiguredRelationKeys = new Set([...userFamilyKeys, ...customKeys, ...defaultRelKeys]);
-
-    // 2. Folder filter: If includedFolders is configured, notes inside those folders are included
-    const folders = (this.settings.includedFolders || [])
-      .map(f => f.trim().replace(/^\/|\/$/g, "").replace(/\\/g, "/").toLowerCase()).filter(Boolean);
-    if (folders.some(f => normPath === f || normPath.startsWith(f + "/"))) return true;
+    // 2. Folder filter: Notes inside includedFolders are included
+    const normPath = file.path.replace(/\\/g, "/").toLowerCase();
+    if (cfg.folders.some(f => normPath === f || normPath.startsWith(f + "/"))) return true;
 
     // 3. Also include any note outside includedFolders if it defines relation properties
     if (cache && cache.frontmatter) {
       const fm = cache.frontmatter;
-      const hasRelProps = Object.keys(fm).some(k => {
-        const lk = k.toLowerCase().trim();
-        return allConfiguredRelationKeys.has(lk);
-      });
-      if (hasRelProps) return true;
-    }
-
-    // 4. Also include if this note is referenced as a relation by any snapshot in the vault
-    if (this.fileRelationsSnapshot) {
-      for (const [_, snap] of this.fileRelationsSnapshot) {
-        if ((snap.fathers || []).includes(bLo) || (snap.mothers || []).includes(bLo) ||
-            (snap.sons || []).includes(bLo) || (snap.daughters || []).includes(bLo) ||
-            (snap.brothers || []).includes(bLo) || (snap.sisters || []).includes(bLo) ||
-            (snap.husbands || []).includes(bLo) || (snap.wives || []).includes(bLo)) {
+      for (const k of Object.keys(fm)) {
+        if (k !== "position" && cfg.allConfiguredRelationKeys.has(k.toLowerCase().trim())) {
           return true;
         }
-        for (const c of (snap.custom || [])) {
-          if ((c.forwardTargets || []).includes(bLo) || (c.inverseTargets || []).includes(bLo)) {
-            return true;
-          }
-        }
       }
     }
 
-    // 5. Direct vault check: if any note in the vault references this note in family or custom properties
-    for (const f of this.app.vault.getMarkdownFiles()) {
-      if (f.path === file.path) continue;
-      if (exclVals.includes(f.basename.toLowerCase().trim())) continue;
-      const fc = this.app.metadataCache.getFileCache(f);
-      if (!fc || !fc.frontmatter) continue;
-      for (const k of Object.keys(fc.frontmatter)) {
-        const lk = k.toLowerCase().trim();
-        if (allConfiguredRelationKeys.has(lk)) {
-          if (linksUnderProp(fc, k).some(x => bare(x).toLowerCase() === bLo)) return true;
-        }
-      }
+    // 4. O(1) check if this note is referenced as a relation by any note in the vault
+    const bLo = file.basename.toLowerCase().trim();
+    if (this.referencedRelationTargets && this.referencedRelationTargets.has(bLo)) {
+      return true;
     }
 
-    if (!folders.length) return true;
     return false;
   }
 
@@ -5039,7 +5237,12 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     const f = this.app.metadataCache.getFirstLinkpathDest(clean, fromPath);
     if (f instanceof obsidian.TFile) return f;
     const lo = clean.toLowerCase();
-    return this.app.vault.getMarkdownFiles().find(x => x.basename.toLowerCase() === lo) || null;
+    const cached = this._fileByLowerBasename ? this._fileByLowerBasename.get(lo) : null;
+    if (cached instanceof obsidian.TFile) return cached;
+    if (!this.snapshotInitialized) {
+      return this.app.vault.getMarkdownFiles().find(x => x.basename.toLowerCase() === lo) || null;
+    }
+    return null;
   }
 
   /* ─── gender helper ─── */
@@ -5136,8 +5339,8 @@ class RelationsSuitePlugin extends obsidian.Plugin {
       }
     }
 
-    // Direct vault cache scan fallback across all gender-specific relationship properties
-    if (name) {
+    // Direct vault cache scan fallback (only needed before snapshot initialization)
+    if (name && !this.snapshotInitialized) {
       const maleKeys = [...sonKeys, ...broKeys, ...fatKeys, ...husbKeys];
       const femaleKeys = [...dauKeys, ...sisKeys, ...motKeys, ...wifeKeys];
 
@@ -5171,24 +5374,24 @@ class RelationsSuitePlugin extends obsidian.Plugin {
 
   extractRelationsSnapshot(file, cache) {
     if (!cache || !cache.frontmatter) return null;
-    const S = this.settings;
+    const cfg = this._getRelationConfig();
+    const fm = cache.frontmatter;
 
-    const getPropKeys = (k1, k2, fallbackNames = []) => {
-      const list = [...this.getPropList(S[k1]), ...this.getPropList(S[k2])];
-      if (list.length > 0) {
-        return new Set(list.map(s => s.toLowerCase().trim()).filter(Boolean));
+    let hasAnyRelKey = false;
+    for (const k of Object.keys(fm)) {
+      if (k !== "position" && cfg.allConfiguredRelationKeys.has(k.toLowerCase().trim())) {
+        hasAnyRelKey = true;
+        break;
       }
-      return new Set((fallbackNames || []).map(s => s.toLowerCase().trim()).filter(Boolean));
-    };
+    }
 
-    const fatKeys  = getPropKeys("fatherProperty", "fatherProps", ["father"]);
-    const motKeys  = getPropKeys("motherProperty", "motherProps", ["mother"]);
-    const husbKeys = getPropKeys("husbandProperty", "husbandProps", ["husband"]);
-    const wifeKeys = getPropKeys("wifeProperty", "wifeProps", ["wife"]);
-    const sonKeys  = getPropKeys("sonProperty", "sonProps", ["son"]);
-    const dauKeys  = getPropKeys("daughterProperty", "daughterProps", ["daughter"]);
-    const broKeys  = getPropKeys("brotherProperty", "brotherProps", ["brother"]);
-    const sisKeys  = getPropKeys("sisterProperty", "sisterProps", ["sister"]);
+    if (!hasAnyRelKey) {
+      return {
+        fathers: [], mothers: [], husbands: [], wives: [],
+        sons: [], daughters: [], brothers: [], sisters: [],
+        custom: []
+      };
+    }
 
     const getNamesForKeys = (keys) => {
       const names = new Set();
@@ -5202,40 +5405,84 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     };
 
     const custom = [];
-    for (const rel of (S.relations || [])) {
-      if (rel.enabled === false || !rel.forward || !rel.inverse) continue;
-      const fwd = rel.forward.trim();
-      const inv = rel.inverse.trim();
-      if (!fwd || !inv) continue;
+    for (const rel of cfg.activeRelations) {
       custom.push({
-        forward: fwd,
-        inverse: inv,
-        forwardTargets: linksUnderProp(cache, fwd).map(n => bare(n).toLowerCase()).filter(Boolean),
-        inverseTargets: linksUnderProp(cache, inv).map(n => bare(n).toLowerCase()).filter(Boolean)
+        forward: rel.forward,
+        inverse: rel.inverse,
+        forwardTargets: linksUnderProp(cache, rel.forward).map(n => bare(n).toLowerCase()).filter(Boolean),
+        inverseTargets: linksUnderProp(cache, rel.inverse).map(n => bare(n).toLowerCase()).filter(Boolean)
       });
     }
 
     return {
-      fathers: getNamesForKeys(fatKeys),
-      mothers: getNamesForKeys(motKeys),
-      husbands: getNamesForKeys(husbKeys),
-      wives: getNamesForKeys(wifeKeys),
-      sons: getNamesForKeys(sonKeys),
-      daughters: getNamesForKeys(dauKeys),
-      brothers: getNamesForKeys(broKeys),
-      sisters: getNamesForKeys(sisKeys),
+      fathers: getNamesForKeys(cfg.fat.lowerSet),
+      mothers: getNamesForKeys(cfg.mot.lowerSet),
+      husbands: getNamesForKeys(cfg.husb.lowerSet),
+      wives: getNamesForKeys(cfg.wife.lowerSet),
+      sons: getNamesForKeys(cfg.son.lowerSet),
+      daughters: getNamesForKeys(cfg.dau.lowerSet),
+      brothers: getNamesForKeys(cfg.bro.lowerSet),
+      sisters: getNamesForKeys(cfg.sis.lowerSet),
       custom
     };
   }
 
   initRelationsSnapshot() {
     this.fileRelationsSnapshot.clear();
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (!this.isIncluded(file)) continue;
+    this.knownNonRelationFiles.clear();
+    this.referencedRelationTargets.clear();
+    this._fileByLowerBasename.clear();
+
+    const cfg = this._getRelationConfig();
+    const mdFiles = this.app.vault.getMarkdownFiles();
+    const hasFolderFilter = cfg.folders.length > 0;
+    const deferredFiles = hasFolderFilter ? [] : null;
+
+    for (const file of mdFiles) {
+      this._fileByLowerBasename.set(file.basename.toLowerCase(), file);
       const cache = this.app.metadataCache.getFileCache(file);
-      if (cache) {
+      if (this.isFileExcludedBySettings(file, cache, cfg)) continue;
+
+      const fm = cache ? cache.frontmatter : null;
+      let hasRelProps = false;
+      if (fm) {
+        for (const k of Object.keys(fm)) {
+          if (k !== "position" && cfg.allConfiguredRelationKeys.has(k.toLowerCase().trim())) {
+            hasRelProps = true;
+            break;
+          }
+        }
+      }
+
+      if (hasRelProps) {
         const snap = this.extractRelationsSnapshot(file, cache);
-        if (snap) this.fileRelationsSnapshot.set(file.path, snap);
+        if (snap && this.hasAnyRelationInSnap(snap)) {
+          this.fileRelationsSnapshot.set(file.path, snap);
+          this.addSnapTargetsToReferenced(snap);
+        } else if (fm) {
+          this.knownNonRelationFiles.add(file.path);
+        }
+        continue;
+      }
+
+      if (!hasFolderFilter) {
+        if (fm) this.knownNonRelationFiles.add(file.path);
+      } else {
+        const normPath = file.path.replace(/\\/g, "/").toLowerCase();
+        if (cfg.folders.some(f => normPath === f || normPath.startsWith(f + "/"))) {
+          if (fm) this.knownNonRelationFiles.add(file.path);
+        } else {
+          deferredFiles.push({ file, fm });
+        }
+      }
+    }
+
+    if (hasFolderFilter && deferredFiles.length > 0) {
+      for (const entry of deferredFiles) {
+        const bLo = entry.file.basename.toLowerCase().trim();
+        if (this.referencedRelationTargets.has(bLo) && entry.fm) {
+          this.knownNonRelationFiles.add(entry.file.path);
+        }
       }
     }
   }
@@ -5628,7 +5875,16 @@ class RelationsSuitePlugin extends obsidian.Plugin {
           }
 
           const newSnap = this.extractRelationsSnapshot(tFile, { frontmatter: fm });
-          if (newSnap) this.fileRelationsSnapshot.set(filePath, newSnap);
+          if (newSnap) {
+            if (this.hasAnyRelationInSnap(newSnap)) {
+              this.fileRelationsSnapshot.set(filePath, newSnap);
+              if (this.knownNonRelationFiles) this.knownNonRelationFiles.delete(filePath);
+              this.addSnapTargetsToReferenced(newSnap);
+            } else {
+              this.fileRelationsSnapshot.delete(filePath);
+              if (this.knownNonRelationFiles) this.knownNonRelationFiles.add(filePath);
+            }
+          }
         });
       } catch (_) {}
 
@@ -6074,7 +6330,15 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     if (!this.isIncluded(file)) return false;
     const cache = this.app.metadataCache.getFileCache(file);
     if (!cache) return false;
-    const oldSnap = this.fileRelationsSnapshot.get(file.path);
+    const hasOldEntry = this.fileRelationsSnapshot.has(file.path);
+    const wasKnownNonRel = this.knownNonRelationFiles && this.knownNonRelationFiles.has(file.path);
+    const emptySnap = {
+      fathers: [], mothers: [], husbands: [], wives: [],
+      sons: [], daughters: [], brothers: [], sisters: [], custom: []
+    };
+    const oldSnap = hasOldEntry
+      ? this.fileRelationsSnapshot.get(file.path)
+      : (wasKnownNonRel ? emptySnap : null);
     const newSnap = this.extractRelationsSnapshot(file, cache);
 
     let hasRemovals = false;
@@ -6174,11 +6438,27 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     }
 
     if (newSnap) {
-      this.fileRelationsSnapshot.set(file.path, newSnap);
+      if (this.hasAnyRelationInSnap(newSnap)) {
+        this.fileRelationsSnapshot.set(file.path, newSnap);
+        if (this.knownNonRelationFiles) this.knownNonRelationFiles.delete(file.path);
+        this.addSnapTargetsToReferenced(newSnap);
+      } else {
+        this.fileRelationsSnapshot.delete(file.path);
+        if (this.knownNonRelationFiles && cache.frontmatter) {
+          this.knownNonRelationFiles.add(file.path);
+        }
+      }
+      if (hasRemovals) {
+        this.rebuildReferencedTargets();
+      }
     }
 
-    // Only runSync if new relations were added (or first load). Never runSync on pure property removals!
-    if (!oldSnap || hasAdditions) {
+    // Only runSync if new relations were added (or relevant first load). Never runSync on pure property removals or unrelated notes!
+    const isRelevantNewNote = !oldSnap && (
+      this.hasAnyRelationInSnap(newSnap) ||
+      (this.referencedRelationTargets && this.referencedRelationTargets.has(file.basename.toLowerCase().trim()))
+    );
+    if (isRelevantNewNote || hasAdditions) {
       this.runSync(file, cache);
       if (hasAdditions && oldSnap && newSnap) {
         const diffAdd = (oldList, newList) => (newList || []).filter(x => !(oldList || []).includes(x));
@@ -6205,6 +6485,16 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     if (!(file instanceof obsidian.TFile) || file.extension !== "md") return;
     const oldBasename = oldPath.split("/").pop().replace(/\.md$/i, "").trim();
     const newBasename = file.basename;
+    if (this.fileRelationsSnapshot) this.fileRelationsSnapshot.delete(oldPath);
+    if (this.knownNonRelationFiles) this.knownNonRelationFiles.delete(oldPath);
+    if (this._fileByLowerBasename) {
+      if (oldBasename && this._fileByLowerBasename.get(oldBasename.toLowerCase())?.path === oldPath) {
+        this._fileByLowerBasename.delete(oldBasename.toLowerCase());
+      }
+      if (newBasename) {
+        this._fileByLowerBasename.set(newBasename.toLowerCase(), file);
+      }
+    }
     if (!oldBasename || !newBasename || oldBasename.toLowerCase() === newBasename.toLowerCase()) return;
 
     const oldLower = oldBasename.toLowerCase();
@@ -6268,17 +6558,42 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     const targetCache = this.app.metadataCache.getFileCache(targetFile);
     if (targetCache) {
       const snap = this.extractRelationsSnapshot(targetFile, targetCache);
-      if (snap) this.fileRelationsSnapshot.set(targetFile.path, snap);
+      if (snap && this.hasAnyRelationInSnap(snap)) {
+        this.fileRelationsSnapshot.set(targetFile.path, snap);
+        if (this.knownNonRelationFiles) this.knownNonRelationFiles.delete(targetFile.path);
+        this.addSnapTargetsToReferenced(snap);
+      } else if (targetCache.frontmatter && this.knownNonRelationFiles) {
+        this.knownNonRelationFiles.add(targetFile.path);
+      }
     }
 
-    this.reconcileFamilyUnit(targetFile.basename);
+    const relEntries = this.getIncludedRelationEntries();
+    const targetHasRel = targetCache && targetCache.frontmatter && this.hasAnyRelationInSnap(this.fileRelationsSnapshot.get(targetFile.path));
+    const targetIsReferenced = this.referencedRelationTargets && this.referencedRelationTargets.has(targetName);
+
+    // Quick check: if neither this note nor any relation note references it, skip heavy reconciliation
+    if (!targetHasRel && !targetIsReferenced) {
+      let anyRelRef = false;
+      for (const { file, cache: c } of relEntries) {
+        if (file.path === targetFile.path) continue;
+        for (const k of Object.keys(c.frontmatter)) {
+          if (k === "position") continue;
+          if (linksUnderProp(c, k).some(n => bare(n).toLowerCase() === targetName)) {
+            anyRelRef = true;
+            break;
+          }
+        }
+        if (anyRelRef) break;
+      }
+      if (!anyRelRef) return;
+    }
+
+    this.reconcileFamilyUnit(targetFile.basename, relEntries);
 
     // Reconcile all notes that link to targetFile.basename (Blindspot 2)
     const referrers = new Set();
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (file.path === targetFile.path || !this.isIncluded(file)) continue;
-      const c = this.app.metadataCache.getFileCache(file);
-      if (!c || !c.frontmatter) continue;
+    for (const { file, cache: c } of relEntries) {
+      if (file.path === targetFile.path) continue;
       for (const k of Object.keys(c.frontmatter)) {
         if (k === "position") continue;
         if (linksUnderProp(c, k).some(n => bare(n).toLowerCase() === targetName)) {
@@ -6289,20 +6604,20 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     }
     for (const refName of referrers) {
       this.clearTombstonesFor(refName);
-      this.reconcileFamilyUnit(refName);
+      this.reconcileFamilyUnit(refName, relEntries);
     }
 
-    this.applyPairs(targetFile, targetCache);
+    this.applyPairs(targetFile, targetCache, relEntries);
 
     await this.flush();
   }
 
   async syncAllVault() {
-    const files = this.app.vault.getMarkdownFiles().filter(f => this.isIncluded(f));
-    new obsidian.Notice(`Simple Relation Sync: scanning ${files.length} notes…`);
-    for (const file of files) {
-      const cache = this.app.metadataCache.getFileCache(file);
-      if (cache) this.runSync(file, cache);
+    const relEntries = this.getIncludedRelationEntries();
+    new obsidian.Notice(`Simple Relation Sync: scanning ${relEntries.length} notes…`);
+    for (const { file, cache } of relEntries) {
+      this.applyPairs(file, cache, relEntries);
+      this.reconcileFamilyUnit(file.basename, relEntries);
     }
     await this.flush();
     this.initRelationsSnapshot();
@@ -6311,12 +6626,32 @@ class RelationsSuitePlugin extends obsidian.Plugin {
 
   /* ─── core sync engine ─── */
 
-  runSync(sourceFile, cache) {
-    this.applyPairs(sourceFile, cache);
-    this.reconcileFamilyUnit(sourceFile.basename);
+  getIncludedRelationEntries() {
+    const cfg = this._getRelationConfig();
+    const entries = [];
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!this.isIncluded(file)) continue;
+      const c = this.app.metadataCache.getFileCache(file);
+      if (!c || !c.frontmatter) continue;
+      let hasRelKey = false;
+      for (const k of Object.keys(c.frontmatter)) {
+        if (k !== "position" && cfg.allConfiguredRelationKeys.has(k.toLowerCase().trim())) {
+          hasRelKey = true;
+          break;
+        }
+      }
+      if (hasRelKey) entries.push({ file, cache: c });
+    }
+    return entries;
   }
 
-  applyPairs(source, cache) {
+  runSync(sourceFile, cache) {
+    const relEntries = this.getIncludedRelationEntries();
+    this.applyPairs(sourceFile, cache, relEntries);
+    this.reconcileFamilyUnit(sourceFile.basename, relEntries);
+  }
+
+  applyPairs(source, cache, prefilteredEntries = null) {
     if (!source || !(source instanceof obsidian.TFile)) return;
     const activeRelations = (this.settings.relations || []).filter(
       rel => rel.enabled !== false && rel.forward && rel.inverse && rel.forward.trim() && rel.inverse.trim()
@@ -6324,6 +6659,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     if (activeRelations.length === 0) return;
 
     const sourceNameLo = bare(source.basename).toLowerCase();
+    const sourceIncluded = this.isIncluded(source);
 
     // 1. Outgoing custom relations from source
     if (cache && cache.frontmatter) {
@@ -6333,14 +6669,14 @@ class RelationsSuitePlugin extends obsidian.Plugin {
 
         for (const name of linksUnderProp(cache, fwd)) {
           const target = this.resolve(name, source.path);
-          if (target && target.path !== source.path && (this.isIncluded(target) || this.isIncluded(source)))
+          if (target && target.path !== source.path && (sourceIncluded || this.isIncluded(target)))
             this.enqueue(target, inv, source.basename);
         }
 
         if (fwd.toLowerCase() !== inv.toLowerCase()) {
           for (const name of linksUnderProp(cache, inv)) {
             const target = this.resolve(name, source.path);
-            if (target && target.path !== source.path && (this.isIncluded(target) || this.isIncluded(source)))
+            if (target && target.path !== source.path && (sourceIncluded || this.isIncluded(target)))
               this.enqueue(target, fwd, source.basename);
           }
         }
@@ -6348,11 +6684,9 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     }
 
     // 2. Incoming custom relations to source from vault notes (Blindspots 9 & 10)
-    for (const otherFile of this.app.vault.getMarkdownFiles()) {
+    const entries = prefilteredEntries || this.getIncludedRelationEntries();
+    for (const { file: otherFile, cache: oCache } of entries) {
       if (otherFile.path === source.path) continue;
-      if (!this.isIncluded(otherFile) && !this.isIncluded(source)) continue;
-      const oCache = this.app.metadataCache.getFileCache(otherFile);
-      if (!oCache || !oCache.frontmatter) continue;
 
       for (const rel of activeRelations) {
         const fwd = rel.forward.trim();
@@ -6372,7 +6706,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
 
   /* ─── Unified Nuclear Family Unit Reconciliation Engine ─── */
 
-  reconcileFamilyUnit(personName) {
+  reconcileFamilyUnit(personName, prefilteredEntries = null) {
     if (!personName) return;
     const cleanP = bare(personName);
     const pLo = cleanP.toLowerCase();
@@ -6421,11 +6755,10 @@ class RelationsSuitePlugin extends obsidian.Plugin {
       for (const sk of sisKeys) linksUnderProp(pCache, sk).forEach(n => siblings.add(bare(n)));
     }
 
+    const relEntries = prefilteredEntries || this.getIncludedRelationEntries();
+
     // 2. Vault notes listing person as son/daughter or brother/sister
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (!this.isIncluded(file)) continue;
-      const c = this.app.metadataCache.getFileCache(file);
-      if (!c || !c.frontmatter) continue;
+    for (const { file, cache: c } of relEntries) {
 
       let listsAsSon = false;
       let listsAsDau = false;
@@ -6546,10 +6879,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
       const parLowers = new Set([...fatLowers, ...motLowers]);
       const checkCoParents = this.settings.autoLinkSpouseCoParent !== false;
 
-      for (const file of this.app.vault.getMarkdownFiles()) {
-        if (!this.isIncluded(file)) continue;
-        const c = this.app.metadataCache.getFileCache(file);
-        if (!c || !c.frontmatter) continue;
+      for (const { file, cache: c } of relEntries) {
 
         // Step 2b: Vault notes listing any sibling as son/daughter or peer sibling
         if (sibLowers.size > 0 && this.settings.autoLinkSiblings !== false) {
@@ -6751,10 +7081,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
     }
 
     // Vault notes listing person as father/mother or husband/wife
-    for (const file of this.app.vault.getMarkdownFiles()) {
-      if (!this.isIncluded(file)) continue;
-      const c = this.app.metadataCache.getFileCache(file);
-      if (!c || !c.frontmatter) continue;
+    for (const { file, cache: c } of relEntries) {
 
       for (const fk of fatKeys) {
         if (linksUnderProp(c, fk).some(x => bare(x).toLowerCase() === pLo)) children.add(file.basename);
@@ -6813,10 +7140,7 @@ class RelationsSuitePlugin extends obsidian.Plugin {
       const childLowers = new Set([...children].map(c => bare(c).toLowerCase()).filter(c => c !== pLo));
 
       if (spLowers.size > 0 || childLowers.size > 0) {
-        for (const file of this.app.vault.getMarkdownFiles()) {
-          if (!this.isIncluded(file)) continue;
-          const c = this.app.metadataCache.getFileCache(file);
-          if (!c || !c.frontmatter) continue;
+        for (const { file, cache: c } of relEntries) {
 
           // Notes listing spouse as father/mother -> add to children (Blindspot 8)
           if (spLowers.size > 0) {
